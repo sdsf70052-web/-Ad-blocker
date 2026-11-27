@@ -1,0 +1,2694 @@
+__id__ = "ayu_adfilter"
+__name__ = "Ad Filter · 广告过滤"
+__description__ = "Deterministic ad filter for AyuGram: hard rules (regex), domain blacklist, blocked senders, sponsored posts — blocked messages are dropped on arrival. 为 AyuGram 设计的确定性广告过滤：硬规则/域名黑名单/屏蔽发送者/赞助广告，命中直接不接收。"
+__author__ = "金坷垃 & Muse"
+__version__ = "1.5.0"
+__icon__ = "exteraPlugins/1"
+__app_version__ = ">=10.0.0"
+__sdk_version__ = ">=1.4.4.3"
+__category__ = "chats"
+
+# Ad Filter for AyuGram (exteraGram plugin)
+# =================================================
+# A deterministic ad filter — a message is blocked only for a
+# reason the user can point at. No scoring, no heuristics:
+#
+#   1. Sponsored post (toggle).
+#   2. Blocked sender — direct sender, via-bot, forward origin
+#      (from_id / saved_from_peer) or replied-to sender.
+#   3. Whitelisted sender/dialog — exempts layers 4-5.
+#   4. Domain blacklist — domains are extracted from the body,
+#      hidden text-links, button URLs and link-preview cards, so a
+#      link-only post still dies by its domain.
+#   5. Hard rules — the user's regex list (same format as the
+#      client's built-in filter: one line, "|" separated, or one
+#      rule per line), matched against the full match text (body +
+#      captions + poll + hidden links + button text/URLs + preview
+#      title/description/URL + document file name).
+#
+# Blocked messages are dropped on arrival/load ("drop mode",
+# toggleable) and purged from open chats; the dialog list falls
+# back to the last clean message of the dialog. Nothing is ever
+# deleted from the database or the server: turning the plugin off
+# (or removing the rule that hit) and re-entering a chat restores
+# everything. Private chats are exempt by default (toggle). Own
+# messages are NOT exempt. Service/action messages are never
+# judged.
+#
+# Quick-add: select text inside a message and use the "Add as
+# rule" entry in the text-selection toolbar — the selection is
+# appended to the rule list in the user's own format ("|keyword",
+# whitespace-tolerant, regex-escaped).
+#
+# Hook points (every class/method/field name was verified against
+# the AyuGram4A source tree; the settings page shows each hook's
+# live status, trigger counts and per-message verdicts):
+#   * com.radolyn.ayugram.AyuFilter.isFiltered — the client's own
+#     verdict entry (bonus layer; absent on some builds).
+#   * ChatActivityAdapter.getItemViewType — render-time verdict +
+#     physical purge of the loaded list (the -1000 view type alone
+#     does not hide rows on these builds).
+#   * ChatActivity.processNewMessages + messagesDidLoad — drop on
+#     arrival/load, sparing the newest blocked message so the
+#     client's read marker can pass over dropped ads.
+#   * ChatActivity.onResume — re-judge/purge live chats.
+#   * DialogCell.update — dialog-list fallback to the last clean
+#     message (learned snapshots, persisted).
+#   * TextSelectionHelper.createActionCallback — runtime-discovered
+#     anonymous callback class; adds "Add as rule" to the floating
+#     text-selection toolbar.
+#
+# UI languages: 简体中文 / English (follows the client's language,
+# switchable in settings). All user-facing strings live in the
+# _STRINGS table below — add a language by adding one dict.
+#
+# License: MIT. Authors: 金坷垃 (sdsf70052-web) & Muse.
+
+import json
+import re
+
+from java import jclass, jint, jlong
+from base_plugin import BasePlugin, MethodHook
+try:
+    from ui.bulletin import BulletinHelper
+except Exception:
+    BulletinHelper = None
+from hook_utils import find_class, get_private_field
+try:
+    from hook_utils import java_class as _java_class
+except Exception:
+    _java_class = None
+try:
+    from hook_utils import get_method as _get_method
+except Exception:
+    _get_method = None
+from ui.settings import Header, Switch, EditText, Text, Divider
+
+LOG_TAG = "AyuAdFilter"
+
+_RULES_MAX = 500000
+_LIST_MAX = 100000
+_HIDE_VIEW_TYPE = -1000
+
+try:
+    JLog = jclass("android.util.Log")
+except Exception:
+    JLog = None
+
+try:
+    MessagesController = jclass("org.telegram.messenger.MessagesController")
+except Exception:
+    MessagesController = None
+
+try:
+    JArrayList = jclass("java.util.ArrayList")
+except Exception:
+    JArrayList = None
+
+_PLACEHOLDER_BY_LANG = {"zh": "最新消息已被过滤", "en": "Latest message was filtered"}
+# Snapshots persist across language switches, so placeholder
+# recognition must accept every language's wording.
+_PLACEHOLDER_ALL = frozenset(_PLACEHOLDER_BY_LANG.values())
+_PLACEHOLDER_TEXT = _PLACEHOLDER_BY_LANG["zh"]
+
+# ---------- i18n ----------
+# Every user-facing string. Add a language = add one dict with
+# the same keys; _detect_lang() maps the client's locale onto a
+# table key ("zh" for any zh-*, "en" for everything else).
+_STRINGS = {
+    "zh": {
+        "set_title": "广告过滤 · AyuGram",
+        "enabled": "启用过滤",
+        "enabled_sub": "确定性判定：只有命中硬规则、域名黑名单、屏蔽发送者或赞助标记才拦，没有评分。会话列表回退已内置（见下面开关），自带正则过滤可以关掉，关键词只填这里一份就行。",
+        "drop": "命中直接不接收（暴力模式）",
+        "drop_sub": "命中的消息在加载/到达时就从聊天里摘掉、不留空行；关掉则只在渲染时隐藏。数据库不动，关插件重进即恢复。",
+        "sponsored": "屏蔽官方赞助广告",
+        "sponsored_sub": "带「赞助」标记的帖子直接拦。",
+        "private": "在私聊中也过滤",
+        "private_sub": "默认私聊不过滤（硬规则/域名/发送者也不查），避免误伤正常聊天。",
+        "dialog_list": "会话列表回退显示",
+        "dialog_list_sub": "列表里某会话的最新消息被过滤时，预览回退显示该会话上一条干净消息（真实文字+日期）；从没见过干净消息的会话显示「最新消息已被过滤」。",
+        "domains_hint": "域名黑名单：一行一个，如 foxievpn.com（正文干净、只有链接的广告靠这个拦截；链接会从正文/隐藏链接/按钮/预览卡里统一提取）",
+        "blocked_hint": "屏蔽发送者：数字 ID、@用户名 或 名称片段，换行或用 | 分隔（转发来的按源头算）",
+        "whitelist_hint": "白名单（豁免硬规则与域名）：数字 ID、@用户名 或 名称片段，换行或用 | 分隔",
+        "rules_hint": "硬规则（正则，一行一条，或一行内用 | 分隔多条，与自带格式相同）：命中直接拦",
+        "help_divider": "判定顺序：赞助 → 屏蔽发送者 → 白名单豁免 → 域名黑名单 → 硬规则。匹配范围 = 正文 + 附文 + 投票 + 隐藏链接 URL + 按钮文字/链接 + 链接预览标题/描述/网址 + 文档文件名，所以关键词藏在按钮里的广告也能命中。\n快捷加规则：在聊天里长按消息、划选广告的特征文字，选区菜单（复制/引用/翻译那一排）里点「填入规则」即可添加，不用手打。\n关键词没生效先看两处：① 本页底部钩子状态是否全 ✓；② 判定记录里有没有那条消息——没有记录就是钩子没挂上，有记录写着放行就是规则没命中。",
+        "lang_row": "界面语言",
+        "lang_cur_auto": "当前：跟随客户端",
+        "lang_switched": "语言已切换，重新打开本页生效",
+        "section_check": "检查与统计",
+        "refresh_now": "立即按新设置刷新已打开的聊天",
+        "refresh_now_sub": "改设置本身也会自动立即生效，这里是手动兜底。",
+        "stats_row": "运行统计与判定记录",
+        "stats_row_sub": "点开看每条的判定原因",
+        "stats_line1": "运行统计：硬规则拦截 %d 条、域名拦截 %d 条、发送者拦截 %d 条、赞助拦截 %d 条；判定放行 %d 条。重启后计数清零。\n钩子状态：%s",
+        "stats_unknown": "未知（刚加载，进一次聊天后回来看）",
+        "stats_counts": "\n钩子触发计数：渲染 %d 次、加载丢弃 %d 次、新消息丢弃 %d 次、回聊天 %d 次。全 0 = 钩子挂上了但回调没被调用。",
+        "stats_sel": "\n选区菜单：%s（工具栏出现 %d 次、点击填入 %d 次）。",
+        "stats_sel_ready": "已挂载 ",
+        "stats_sel_armed": "已布防，打开任意聊天后自动挂载",
+        "hook_client": "客户端判定入口",
+        "hook_render": "聊天渲染",
+        "hook_drop": "接收丢弃",
+        "hook_resume": "回聊天刷新",
+        "hook_dialogs": "会话列表",
+        "hook_selmenu": "选区菜单",
+        "hook_off": "✗未挂上",
+        "stats_title": "运行统计",
+        "hook_errors": "钩子错误（诊断）",
+        "verdicts_title": "最近判定记录",
+        "recent_n": "最近 %d 条（最新在最后）：\n%s",
+        "verdicts_empty": "暂无记录。进任意频道划几下再回来看——每条消息为什么被拦或被放行都记在这里；如果一条都没记，说明钩子没挂上，对照上面的钩子状态排查。",
+        "listlog_title": "会话列表回退记录",
+        "listlog_empty": "暂无记录。列表绑定 %d 次、回退替换 %d 次。回会话列表划几下再回来看。",
+        "verdict_blocked": "拦截[%s] id=%d %s",
+        "verdict_passed": "放行 id=%d %s",
+        "resolve_fail_1": "渲染钩已触发，但取不到 messagesStartRow/EndRow（字段访问失败）",
+        "resolve_fail_2": "渲染钩已触发，但在范围内取不到消息列表（frozen/filtered/messages 均为空）",
+        "resolve_fail_3": "渲染钩已触发，但按下标取消息失败：%r",
+        "detail_service": "服务消息",
+        "detail_sponsored": "赞助广告",
+        "detail_sender": "发送者命中",
+        "detail_private": "私聊未开启",
+        "detail_whitelist": "白名单豁免",
+        "detail_domain": "域名命中 %s",
+        "detail_rule": "硬规则命中 /%s/",
+        "detail_none": "未命中（匹配文本开头：%s）",
+        "bulletin_no_text": "没取到选中的文字",
+        "bulletin_dup": "这条规则已经有了：",
+        "bulletin_added": "已加入规则：",
+        "bulletin_add_fail": "添加失败：",
+        "menu_add_rule": "填入规则",
+        "placeholder": "最新消息已被过滤",
+        "list_note_good": "会话 %d：最新被过滤 → 用记下的干净消息",
+        "list_note_snap": "会话 %d：最新被过滤 → 用存下的快照（%s…）",
+        "list_note_snap_fail": "会话 %d：有快照但没能用上 → 占位",
+        "list_note_none": "会话 %d：从没见过干净消息 → 占位",
+    },
+    "en": {
+        "set_title": "Ad Filter · AyuGram",
+        "enabled": "Enable filter",
+        "enabled_sub": "Deterministic verdicts only: a message is blocked solely for hitting a hard rule, the domain blacklist, a blocked sender or the sponsored flag — no scoring. The dialog-list fallback is built in (see below); you can turn the client's own regex filter off and keep keywords in this one place.",
+        "drop": "Drop blocked messages on arrival (brutal mode)",
+        "drop_sub": "Blocked messages are removed from the chat as they load/arrive, leaving no empty rows; off = hide at render time only. The database is never touched — disable the plugin and re-enter a chat to restore everything.",
+        "sponsored": "Block official sponsored posts",
+        "sponsored_sub": "Posts carrying the «sponsored» flag are blocked outright.",
+        "private": "Also filter private chats",
+        "private_sub": "Private chats are exempt by default (rules/domains/senders are not even checked), to avoid false hits in normal conversations.",
+        "dialog_list": "Dialog-list fallback preview",
+        "dialog_list_sub": "When a dialog's latest message is filtered, the list preview falls back to that dialog's previous clean message (real text + date); dialogs with no known clean message show “Latest message was filtered”.",
+        "domains_hint": "Domain blacklist: one per line, e.g. foxievpn.com (catches link-only ads with a clean body; links are extracted from the body, hidden text-links, buttons and preview cards)",
+        "blocked_hint": "Blocked senders: numeric IDs, @usernames or name fragments, one per line or | separated (forwards count by their origin)",
+        "whitelist_hint": "Whitelist (exempts rules & domains): numeric IDs, @usernames or name fragments, one per line or | separated",
+        "rules_hint": "Hard rules (regex; one per line, or several on one line separated by | — same format as the built-in filter): a hit blocks the message",
+        "help_divider": "Verdict order: sponsored → blocked sender → whitelist exemption → domain blacklist → hard rules. Match scope = body + caption + poll + hidden link URLs + button text/URLs + preview title/description/URL + document file name, so ads hiding keywords in buttons are caught too.\nQuick-add: long-press a message in a chat, select the ad's signature text, and tap “Add as rule” in the selection toolbar (the Copy/Quote/Translate row) — no typing needed.\nIf a keyword seems ineffective, check two places: ① the hook status at the bottom of this page (all ✓?); ② the verdict log — no record for the message means a hook is not attached; a record saying “allowed” means the rule simply did not match.",
+        "lang_row": "Interface language",
+        "lang_cur_auto": "Current: follow client",
+        "lang_switched": "Language changed — reopen this page to apply",
+        "section_check": "Checks & statistics",
+        "refresh_now": "Re-apply settings to open chats now",
+        "refresh_now_sub": "Changes already apply automatically; this is a manual fallback.",
+        "stats_row": "Statistics & verdict log",
+        "stats_row_sub": "Tap to see why each message was blocked or allowed",
+        "stats_line1": "Statistics: %d blocked by rules, %d by domains, %d by senders, %d sponsored; %d allowed. Counters reset on restart.\nHook status: %s",
+        "stats_unknown": "unknown (just loaded — open a chat, then check back)",
+        "stats_counts": "\nHook trigger counts: render %d, load-drop %d, arrival-drop %d, resume %d. All zero = hooks attached but never called.",
+        "stats_sel": "\nSelection menu: %s (toolbar shown %d times, rule added %d times).",
+        "stats_sel_ready": "mounted ",
+        "stats_sel_armed": "armed — mounts automatically once you open any chat",
+        "hook_client": "client verdict entry",
+        "hook_render": "chat render",
+        "hook_drop": "arrival drop",
+        "hook_resume": "resume refresh",
+        "hook_dialogs": "dialog list",
+        "hook_selmenu": "selection menu",
+        "hook_off": "✗ not hooked",
+        "stats_title": "Statistics",
+        "hook_errors": "Hook errors (diagnostics)",
+        "verdicts_title": "Recent verdicts",
+        "recent_n": "Last %d (newest at the end):\n%s",
+        "verdicts_empty": "No records yet. Open any channel and scroll a bit, then come back — every message's block/allow reason is logged here. If nothing is logged at all, a hook is not attached; compare with the hook status above.",
+        "listlog_title": "Dialog-list fallback log",
+        "listlog_empty": "No records yet. List binds: %d, fallback swaps: %d. Scroll the dialog list a bit, then come back.",
+        "verdict_blocked": "BLOCKED[%s] id=%d %s",
+        "verdict_passed": "ALLOWED id=%d %s",
+        "resolve_fail_1": "Render hook fired, but messagesStartRow/EndRow are unreadable (field access failed)",
+        "resolve_fail_2": "Render hook fired, but no message list in range (frozen/filtered/messages all empty)",
+        "resolve_fail_3": "Render hook fired, but resolving the message by index failed: %r",
+        "detail_service": "service message",
+        "detail_sponsored": "sponsored post",
+        "detail_sender": "blocked sender",
+        "detail_private": "private chats off",
+        "detail_whitelist": "whitelisted",
+        "detail_domain": "domain hit: %s",
+        "detail_rule": "rule hit /%s/",
+        "detail_none": "no match (text starts: %s)",
+        "bulletin_no_text": "Couldn't read the selected text",
+        "bulletin_dup": "Already in your rules: ",
+        "bulletin_added": "Rule added: ",
+        "bulletin_add_fail": "Failed to add: ",
+        "menu_add_rule": "Add as rule",
+        "placeholder": "Latest message was filtered",
+        "list_note_good": "Dialog %d: latest filtered → showing remembered clean message",
+        "list_note_snap": "Dialog %d: latest filtered → using saved snapshot (%s…)",
+        "list_note_snap_fail": "Dialog %d: snapshot unusable → placeholder",
+        "list_note_none": "Dialog %d: no clean message seen yet → placeholder",
+    },
+}
+
+
+def _detect_lang():
+    """Map the client's language onto a _STRINGS key: Telegram's own
+    locale first (LocaleController), the OS locale as fallback.
+    Any zh-* becomes "zh"; everything else becomes "en"."""
+    try:
+        LC = jclass("org.telegram.messenger.LocaleController")
+        code = str(LC.getInstance().getCurrentLocale().getLanguage() or "")
+        if code:
+            return "zh" if code.lower().startswith("zh") else "en"
+    except Exception:
+        pass
+    try:
+        JL = jclass("java.util.Locale")
+        code = str(JL.getDefault().getLanguage() or "")
+        if code:
+            return "zh" if code.lower().startswith("zh") else "en"
+    except Exception:
+        pass
+    return "en"
+
+_SEL_ITEM_ID = 424242
+_TLMessageCls = None
+_MessageObjectCls = None
+_PeerClasses = {}
+
+try:
+    from android_utils import run_on_ui_thread as _run_on_ui_thread
+except Exception:
+    _run_on_ui_thread = None
+
+if _run_on_ui_thread is None:
+    try:
+        from java import dynamic_proxy as _dynamic_proxy
+        _AndroidUtilities = jclass("org.telegram.messenger.AndroidUtilities")
+        _RunnableCls = jclass("java.lang.Runnable")
+
+        class _R(_dynamic_proxy(_RunnableCls)):
+            def __init__(self, fn):
+                super().__init__()
+                self._fn = fn
+
+            def run(self):
+                self._fn()
+
+        def _run_on_ui_thread(fn, delay=0):
+            r = _R(fn)
+            if delay:
+                _AndroidUtilities.runOnUIThread(r, jint(int(delay)))
+            else:
+                _AndroidUtilities.runOnUIThread(r)
+    except Exception:
+        def _run_on_ui_thread(fn, delay=0):
+            fn()
+
+
+def _post_ui(fn, delay_ms=0):
+    """Post fn to the UI thread, optionally delayed. A delay > 0
+    always goes through the handler queue (never runs inline), which
+    the load/resume purges rely on: they are scheduled from inside
+    hooks that run BEFORE ChatActivity has consumed the message
+    page, so the purge must execute after that consumption."""
+    if delay_ms:
+        try:
+            _run_on_ui_thread(fn, int(delay_ms))
+            return
+        except Exception:
+            pass
+    try:
+        _run_on_ui_thread(fn)
+    except Exception:
+        pass
+
+
+def _class_of(name):
+    """Resolve a class name to something reflection can be called
+    on. SDK difference that broke v1.0.0/v1.1.0 on AyuGram 13.1.1:
+    in the current SDK, hook_utils.find_class returns a Python
+    class PROXY — calling getDeclaredMethods()/getDeclaredClasses()
+    on it raises AttributeError, so every hook scan failed and the
+    settings page showed all hooks ✗ (the user's screenshot). The
+    official hook-utils docs say to convert with java_class(...)
+    first. Older SDKs (Nagram XF) returned a real Class, where
+    java_class() is a no-op pass-through — so: convert when the
+    helper exists, fall back to the raw result when it does not."""
+    try:
+        proxy = find_class(name)
+    except Exception:
+        proxy = None
+    if proxy is None:
+        return None
+    if _java_class is not None:
+        try:
+            jc = _java_class(proxy)
+            if jc is not None:
+                return jc
+        except Exception:
+            pass
+    return proxy
+
+
+def _log(msg):
+    try:
+        if JLog is not None:
+            JLog.i(LOG_TAG, str(msg))
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------------
+# Pure helpers (unit-tested off-device)
+# ------------------------------------------------------------------
+
+_URL_RE = re.compile(
+    r"(?:https?://|www\.|t\.me/|telegram\.me/)[^\s<>\]\)\"']+", re.IGNORECASE)
+_BARE_DOMAIN_RE = re.compile(
+    r"\b[a-z0-9][a-z0-9\-]{1,62}\.(?:com|net|io|xyz|top|vip|cc|me|org|app|site|online|club|pro|fun|live|co|tv|gg|link|click|shop|store|buzz|icu|work|life|world|one|dev|info|biz)(?:/[^\s<>\]\)\"']*)?",
+    re.IGNORECASE)
+
+
+def _extract_domains(text):
+    """All domains a message points at, from raw text (visible links,
+    bare domains). Hidden-link / button / preview URLs are appended
+    to the analysed text by the caller, so they land here too."""
+    out = set()
+    if not text:
+        return out
+    for m in _URL_RE.finditer(text):
+        u = m.group(0)
+        u = re.sub(r"^https?://", "", u, flags=re.IGNORECASE)
+        u = re.sub(r"^www\.", "", u, flags=re.IGNORECASE)
+        host = u.split("/")[0].split("?")[0].split("#")[0].strip().lower()
+        if host:
+            out.add(host)
+    for m in _BARE_DOMAIN_RE.finditer(text):
+        host = m.group(0).split("/")[0].strip().lower()
+        if host:
+            out.add(host)
+    return out
+
+
+class AdFilterPlugin(BasePlugin):
+
+    # ---------- settings ----------
+
+    def _stats_text(self):
+        return self._t("stats_line1") % (
+            int(getattr(self, "rule_hides", 0)),
+            int(getattr(self, "domain_hides", 0)),
+            int(getattr(self, "sender_hides", 0)),
+            int(getattr(self, "sponsored_blocked", 0)),
+            int(getattr(self, "passed", 0)),
+            str(getattr(self, "_hook_status", self._t("stats_unknown"))),
+        ) + self._t("stats_counts") % (
+            int((getattr(self, "_calls", {}) or {}).get("view", 0)),
+            int((getattr(self, "_calls", {}) or {}).get("load", 0)),
+            int((getattr(self, "_calls", {}) or {}).get("newmsg", 0)),
+            int((getattr(self, "_calls", {}) or {}).get("resume", 0)),
+        ) + self._t("stats_sel") % (
+            (self._t("stats_sel_ready") + str(getattr(self, "_sel_class", ""))) if getattr(self, "_sel_ready", False) else self._t("stats_sel_armed"),
+            int((getattr(self, "_calls", {}) or {}).get("selmenu", 0)),
+            int((getattr(self, "_calls", {}) or {}).get("selclick", 0)),
+        )
+
+    def _stats_page(self):
+        rows = [Header(text=self._t("stats_title"))]
+        rows.append(Divider(text=self._stats_text()))
+        errs = getattr(self, "_hook_errors", None) or []
+        if errs:
+            rows.append(Header(text=self._t("hook_errors")))
+            rows.append(Divider(text="\n".join("· " + str(e) for e in errs)))
+        rows.append(Header(text=self._t("verdicts_title")))
+        verdicts = getattr(self, "_verdicts", None) or []
+        if verdicts:
+            rows.append(Divider(text=self._t("recent_n") % (
+                len(verdicts), "\n".join("· " + v for v in verdicts))))
+        else:
+            rows.append(Divider(text=self._t("verdicts_empty")))
+        rows.append(Header(text=self._t("listlog_title")))
+        list_log = getattr(self, "_list_log", None) or []
+        if list_log:
+            rows.append(Divider(text=self._t("recent_n") % (
+                len(list_log), "\n".join("· " + v for v in list_log))))
+        else:
+            rows.append(Divider(text=self._t("listlog_empty") % (
+                int(getattr(self, "dialog_binds", 0)), int(getattr(self, "dialog_swaps", 0)))))
+        return rows
+
+    def _on_check_click(self, view):
+        try:
+            self._invalidate_and_refresh(force=True)
+        except Exception as e:
+            _log("check click: %s" % e)
+
+    def _lang(self):
+        pref = "auto"
+        try:
+            pref = str(self.get_setting("af_lang", "auto") or "auto")
+        except Exception:
+            pref = "auto"
+        cached = getattr(self, "_lang_cache", None)
+        if cached is not None and cached[0] == pref:
+            return cached[1]
+        lang = pref if pref in _STRINGS else _detect_lang()
+        try:
+            self._lang_cache = (pref, lang)
+        except Exception:
+            pass
+        return lang
+
+    def _t(self, key):
+        tab = _STRINGS.get(self._lang()) or _STRINGS["en"]
+        if key in tab:
+            return tab[key]
+        return _STRINGS["en"].get(key, key)
+
+    def _on_lang_click(self, view=None):
+        try:
+            cur = str(self.get_setting("af_lang", "auto") or "auto")
+        except Exception:
+            cur = "auto"
+        order = ("auto", "zh", "en")
+        try:
+            nxt = order[(order.index(cur) + 1) % len(order)]
+        except Exception:
+            nxt = "auto"
+        try:
+            self.set_setting("af_lang", nxt)
+        except Exception:
+            pass
+        try:
+            self._lang_cache = None
+        except Exception:
+            pass
+        self._bulletin_info(self._t("lang_switched"))
+
+    def create_settings(self):
+        rows = [
+            Header(text=self._t("set_title")),
+            Switch(key="af_enabled", text=self._t("enabled"), default=True, on_change=self._on_setting_changed,
+                   subtext=self._t("enabled_sub")),
+            Switch(key="af_drop", text=self._t("drop"), default=True, on_change=self._on_setting_changed,
+                   subtext=self._t("drop_sub")),
+            Switch(key="af_sponsored", text=self._t("sponsored"), default=True, on_change=self._on_setting_changed,
+                   subtext=self._t("sponsored_sub")),
+            Switch(key="af_private", text=self._t("private"), default=False, on_change=self._on_setting_changed,
+                   subtext=self._t("private_sub")),
+            Switch(key="af_dialog_list", text=self._t("dialog_list"), default=True, on_change=self._on_setting_changed,
+                   subtext=self._t("dialog_list_sub")),
+            EditText(key="af_domains", hint=self._t("domains_hint"),
+                     default="", multiline=True, max_length=_LIST_MAX, on_change=self._on_setting_changed),
+            EditText(key="af_blocked_senders", hint=self._t("blocked_hint"),
+                     default="", multiline=True, max_length=_LIST_MAX, on_change=self._on_setting_changed),
+            EditText(key="af_whitelist", hint=self._t("whitelist_hint"),
+                     default="", multiline=True, max_length=_LIST_MAX, on_change=self._on_setting_changed),
+            EditText(key="af_rules", hint=self._t("rules_hint"),
+                     default="", multiline=True, max_length=_RULES_MAX, on_change=self._on_setting_changed),
+            Divider(text=self._t("help_divider")),
+            Text(text=self._t("lang_row"),
+                 subtext=(self._t("lang_cur_auto") if str(self.get_setting("af_lang", "auto") or "auto") == "auto"
+                          else ("简体中文" if str(self.get_setting("af_lang", "auto") or "auto") == "zh" else "English")),
+                 on_click=self._on_lang_click),
+            Header(text=self._t("section_check")),
+            Text(text=self._t("refresh_now"), subtext=self._t("refresh_now_sub"),
+                 on_click=self._on_check_click),
+            Text(text=self._t("stats_row"), subtext=self._t("stats_row_sub"),
+                 icon="msg_info", create_sub_fragment=self._stats_page),
+            Divider(text=self._stats_text()),
+        ]
+        return rows
+
+    # ---------- config / refresh machinery ----------
+
+    def _config_sig(self):
+        def g(key, default):
+            try:
+                return self.get_setting(key, default)
+            except Exception:
+                return default
+        return (
+            str(g("af_rules", "") or ""), str(g("af_domains", "") or ""),
+            str(g("af_blocked_senders", "") or ""), str(g("af_whitelist", "") or ""),
+            bool(g("af_enabled", True)), bool(g("af_drop", True)),
+            bool(g("af_sponsored", True)), bool(g("af_private", False)),
+            bool(g("af_dialog_list", True)),
+        )
+
+    def _on_setting_changed(self, value=None):
+        try:
+            self._invalidate_and_refresh()
+        except Exception as e:
+            _log("setting changed: %s" % e)
+
+    def _invalidate_and_refresh(self, force=False):
+        try:
+            sig = self._config_sig()
+            if not force and getattr(self, "_applied_sig", None) == sig:
+                return False
+            self._applied_sig = sig
+            self._rules_version = int(getattr(self, "_rules_version", 0)) + 1
+        except Exception:
+            return False
+        for attr in ("_pat_sig", "_dom_sig", "_blocked_sig", "_white_sig"):
+            try:
+                setattr(self, attr, None)
+            except Exception:
+                pass
+        try:
+            self._verdict_cache = {}
+            self._noted_pass = set()
+        except Exception:
+            pass
+        self.refresh_count = int(getattr(self, "refresh_count", 0)) + 1
+        version = int(getattr(self, "_rules_version", 0))
+
+        def _do_refresh():
+            try:
+                self._flush_snapshots()
+            except Exception:
+                pass
+            try:
+                self._purge_snapshots()
+            except Exception:
+                pass
+            try:
+                self._refresh_all_chats(version)
+            except Exception as e:
+                _log("refresh: %s" % e)
+            try:
+                self._refresh_dialog_cells()
+            except Exception:
+                pass
+        try:
+            _run_on_ui_thread(_do_refresh)
+        except Exception:
+            pass
+        return True
+
+    def _track_chat(self, chat):
+        if chat is None:
+            return
+        try:
+            live = getattr(self, "_live_chats", None)
+            if live is None:
+                live = {}
+                self._live_chats = live
+            live[id(chat)] = chat
+            while len(live) > 6:
+                live.pop(next(iter(live)), None)
+        except Exception:
+            pass
+        try:
+            did = int(self._gf(chat, "dialog_id") or 0)
+        except Exception:
+            did = 0
+        if did:
+            try:
+                by = getattr(self, "_chats_by_dialog", None)
+                if by is None:
+                    by = {}
+                    self._chats_by_dialog = by
+                by[did] = chat
+                while len(by) > 12:
+                    by.pop(next(iter(by)), None)
+            except Exception:
+                pass
+
+    def _refresh_all_chats(self, version):
+        live = getattr(self, "_live_chats", None) or {}
+        done = getattr(self, "_chat_refreshed", None)
+        if done is None:
+            done = {}
+            self._chat_refreshed = done
+        for key, chat in list(live.items()):
+            ok = False
+            try:
+                adapter = chat.chatAdapter
+            except Exception:
+                adapter = None
+            if adapter is None:
+                try:
+                    adapter = get_private_field(chat, "chatAdapter")
+                except Exception:
+                    adapter = None
+            if adapter is not None:
+                # Drop-mode purge first, then re-ask every row.
+                try:
+                    self._purge_live_chat(chat)
+                except Exception:
+                    pass
+                try:
+                    adapter.notifyDataSetChanged(False)
+                    ok = True
+                except Exception:
+                    try:
+                        adapter.notifyDataSetChanged()
+                        ok = True
+                    except Exception:
+                        pass
+            if ok:
+                done[key] = version
+            else:
+                live.pop(key, None)
+
+    def _chat_resumed(self, chat):
+        self._bump("resume")
+        self._track_chat(chat)
+        try:
+            if getattr(self, "_applied_sig", None) != self._config_sig():
+                self._invalidate_and_refresh()
+                return
+            # Re-entry guard: the load that repopulates this chat
+            # lands asynchronously AFTER onResume, and the load
+            # path deliberately spares the newest blocked message
+            # (read-marker fix) — so a purge must be scheduled on
+            # every resume, not only when the rules version moved.
+            # (v1.4.0 bug: a quick-added rule purged the live chat
+            # at add time, but after leaving and re-entering, the
+            # spared ad was back and nothing re-purged it.)
+            try:
+                self._schedule_purge(chat, force=True, delay_ms=250)
+                self._schedule_purge(chat, force=True, delay_ms=1500)
+            except Exception:
+                pass
+            version = int(getattr(self, "_rules_version", 0))
+            done = getattr(self, "_chat_refreshed", None) or {}
+            if done.get(id(chat)) == version:
+                return
+
+            def _do():
+                self._refresh_all_chats(version)
+            try:
+                _run_on_ui_thread(_do)
+            except Exception:
+                pass
+        except Exception as e:
+            _log("resumed: %s" % e)
+
+    def _schedule_purge(self, chat, force=False, delay_ms=0):
+        try:
+            import time as _time
+            now = _time.time()
+            done = getattr(self, "_chat_refreshed", None)
+            if done is None:
+                done = {}
+                self._chat_refreshed = done
+            if force:
+                # Forced purges (load / arrival / resume paths) must
+                # not be swallowed by the render path's 5s bucket:
+                # they fire at moments when a spared blocked message
+                # has JUST landed in the list. Coalesce only bursts
+                # of the same (chat, delay) within 150 ms.
+                key = ("purgeF", id(chat), int(delay_ms))
+                last = done.get(key)
+                if last is not None and (now - float(last)) < 0.15:
+                    return
+                done[key] = now
+            else:
+                bucket = int(now) // 5
+                key = ("purge", id(chat), int(getattr(self, "_rules_version", 0)), bucket)
+                if done.get(key):
+                    return
+                done[key] = True
+
+            def _do():
+                try:
+                    self._purge_live_chat(chat)
+                except Exception:
+                    pass
+                try:
+                    adapter = chat.chatAdapter
+                except Exception:
+                    adapter = None
+                if adapter is not None:
+                    try:
+                        adapter.notifyDataSetChanged(False)
+                    except Exception:
+                        try:
+                            adapter.notifyDataSetChanged()
+                        except Exception:
+                            pass
+            _post_ui(_do, delay_ms)
+        except Exception:
+            pass
+
+    def _purge_live_chat(self, chat):
+        """Drop mode on an already-open chat: remove blocked messages
+        from its loaded `messages` list + messagesDict (public fields,
+        verified in the tree)."""
+        if not bool(self.get_setting("af_drop", True)):
+            return
+        try:
+            messages = get_private_field(chat, "messages")
+        except Exception:
+            messages = None
+        if messages is None:
+            try:
+                messages = chat.messages
+            except Exception:
+                return
+        try:
+            dialog_id = int(get_private_field(chat, "dialog_id"))
+        except Exception:
+            dialog_id = 0
+        removed = self._drop_from_list(messages, dialog_id)
+        if removed:
+            try:
+                dicts = get_private_field(chat, "messagesDict")
+                arr = dicts
+                try:
+                    n = int(arr.size())
+                    seq = [arr.get(jint(i)) for i in range(n)]
+                except Exception:
+                    seq = [arr]
+                for d in seq:
+                    if d is None:
+                        continue
+                    for mid in removed:
+                        try:
+                            d.remove(jint(mid))
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+    # ---------- list settings parsing ----------
+
+    def _parse_people(self, raw):
+        ids = set()
+        unames = []
+        names = []
+        for chunk in str(raw or "").replace("，", ",").replace("|", ",").splitlines():
+            for entry in chunk.split(","):
+                entry = entry.strip()
+                if not entry or entry.startswith("#"):
+                    continue
+                digits = entry[1:] if entry.startswith("-") else entry
+                if digits.isdigit():
+                    try:
+                        ids.add(abs(int(entry)))
+                    except Exception:
+                        pass
+                elif entry.startswith("@") and len(entry) > 1:
+                    unames.append(entry[1:].lower())
+                else:
+                    names.append(entry.lower())
+        return (ids, unames, names)
+
+    def _people(self, key, sig_attr, cache_attr):
+        try:
+            raw = self.get_setting(key, "") or ""
+        except Exception:
+            raw = ""
+        sig = str(raw)
+        if getattr(self, sig_attr, None) == sig:
+            return getattr(self, cache_attr)
+        parsed = self._parse_people(sig)
+        setattr(self, sig_attr, sig)
+        setattr(self, cache_attr, parsed)
+        return parsed
+
+    def _blocked_entries(self):
+        return self._people("af_blocked_senders", "_blocked_sig", "_blocked_cache")
+
+    def _white_entries(self):
+        return self._people("af_whitelist", "_white_sig", "_white_cache")
+
+    def _domains(self):
+        try:
+            raw = self.get_setting("af_domains", "") or ""
+        except Exception:
+            raw = ""
+        sig = str(raw)
+        if getattr(self, "_dom_sig", None) == sig:
+            return self._dom_cache
+        out = set()
+        for chunk in sig.replace("，", ",").replace("|", ",").splitlines():
+            for entry in chunk.split(","):
+                entry = entry.strip().lower()
+                entry = re.sub(r"^https?://", "", entry)
+                entry = entry.split("/")[0].strip()
+                if entry:
+                    out.add(entry)
+        self._dom_sig = sig
+        self._dom_cache = out
+        return out
+
+    def _patterns(self):
+        try:
+            raw = self.get_setting("af_rules", "") or ""
+        except Exception:
+            raw = ""
+        sig = str(raw)
+        if getattr(self, "_pat_sig", None) == sig:
+            return self._pat_cache
+        pats = []
+        for line in sig.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("re:"):
+                line = line[3:].strip()
+                if not line:
+                    continue
+            try:
+                pats.append(re.compile(line, re.IGNORECASE))
+                continue
+            except re.error:
+                pass
+            if "|" in line:
+                for part in line.split("|"):
+                    part = part.strip()
+                    if not part:
+                        continue
+                    try:
+                        pats.append(re.compile(part, re.IGNORECASE))
+                    except re.error:
+                        try:
+                            pats.append(re.compile(re.escape(part), re.IGNORECASE))
+                        except Exception:
+                            pass
+            else:
+                try:
+                    pats.append(re.compile(re.escape(line), re.IGNORECASE))
+                except Exception:
+                    pass
+        self._pat_sig = sig
+        self._pat_cache = pats
+        return pats
+
+    # ---------- message inspection ----------
+
+    def _plain_text(self, mo):
+        parts = []
+        try:
+            owner = mo.messageOwner
+        except Exception:
+            owner = None
+        try:
+            cap = mo.caption
+        except Exception:
+            cap = None
+        has_caption = False
+        try:
+            has_caption = cap is not None and len(cap) > 0
+        except Exception:
+            has_caption = False
+        try:
+            t = mo.messageText
+            if t is not None and len(t) > 0:
+                placeholder = False
+                try:
+                    if owner is not None and owner.media is not None and not has_caption:
+                        if not owner.message:
+                            placeholder = True
+                except Exception:
+                    pass
+                if not placeholder:
+                    parts.append(str(t))
+        except Exception:
+            pass
+        if has_caption:
+            try:
+                parts.append(str(cap))
+            except Exception:
+                pass
+        try:
+            vt = mo.getVoiceTranscription()
+            if vt:
+                parts.append(str(vt))
+        except Exception:
+            pass
+        return parts
+
+    def _analyze(self, mo, group=None):
+        """Extract every signal from a message (group members pooled).
+        Returns dict with the full match text + extracted domains,
+        plus domains set and button/preview extras in the text."""
+        sig = {"domains": 0, "button_url": False, "webpage": False,
+               "forwarded": False, "via_bot": False, "categories": set(),
+               "cta": False, "emoji": 0, "text_len": 0, "fp_bonus": 0}
+        members = []
+        if group is not None:
+            try:
+                ms = group.messages
+                for i in range(int(ms.size())):
+                    m = ms.get(i)
+                    if m is not None:
+                        members.append(m)
+            except Exception:
+                members = []
+        if not members:
+            members = [mo]
+        parts = []
+        for m in members:
+            parts.extend(self._plain_text(m))
+        try:
+            owner = mo.messageOwner
+        except Exception:
+            owner = None
+        if owner is None:
+            sig["text"] = "\n".join(parts)
+            return sig
+        # Raw TL message string: for text posts this IS the body,
+        # for media posts it is the caption — include it verbatim
+        # so matching never depends on messageText/caption quirks
+        # of a given client build.
+        try:
+            raw_msg = owner.message
+            if raw_msg:
+                parts.append(str(raw_msg))
+        except Exception:
+            pass
+        extra = []
+        # Hidden text-links + visible link spans.
+        try:
+            entities = owner.entities
+            if entities is not None:
+                for i in range(int(entities.size())):
+                    e = entities.get(i)
+                    try:
+                        cn = str(e.getClass().getName())
+                        if cn.endswith("TL_messageEntityTextUrl"):
+                            if e.url:
+                                extra.append(str(e.url))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        # Buttons.
+        try:
+            markup = owner.reply_markup
+            rows = markup.rows
+            if rows is not None:
+                for r in range(int(rows.size())):
+                    buttons = rows.get(r).buttons
+                    if buttons is None:
+                        continue
+                    for b in range(int(buttons.size())):
+                        btn = buttons.get(b)
+                        txt = ""
+                        url = ""
+                        try:
+                            txt = str(btn.text or "")
+                        except Exception:
+                            pass
+                        try:
+                            url = str(btn.url or "")
+                        except Exception:
+                            pass
+                        if url:
+                            sig["button_url"] = True
+                            extra.append(url)
+                        if txt:
+                            extra.append(txt)
+        except Exception:
+            pass
+        # Link-preview card.
+        try:
+            media = owner.media
+            if media is not None and "WebPage" in str(media.getClass().getName()):
+                wp = media.webpage
+                if wp is not None:
+                    sig["webpage"] = True
+                    for attr in ("title", "description", "url", "display_url"):
+                        try:
+                            v = getattr(wp, attr)
+                            if v:
+                                extra.append(str(v))
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        # Document file name (prime ad real estate, e.g.
+        # "黎明黑盒_7.0.apk" as a post's visible title).
+        try:
+            media2 = owner.media
+            doc = getattr(media2, "document", None) if media2 is not None else None
+            fname = getattr(doc, "file_name", None) if doc is not None else None
+            if fname:
+                extra.append(str(fname))
+        except Exception:
+            pass
+        # Poll text.
+        try:
+            if bool(mo.isPoll()):
+                poll = owner.media.poll
+                seg = [str(poll.question.text)]
+                answers = poll.answers
+                for i in range(int(answers.size())):
+                    seg.append(str(answers.get(i).text.text))
+                parts.append("\n".join(seg))
+        except Exception:
+            pass
+        # Forward / via-bot.
+        try:
+            if owner.fwd_from is not None:
+                sig["forwarded"] = True
+        except Exception:
+            pass
+        try:
+            if int(owner.via_bot_id or 0):
+                sig["via_bot"] = True
+        except Exception:
+            pass
+        text = "\n".join(parts + extra)
+        sig["text"] = text
+        body = "\n".join(parts)
+        sig["domains_set"] = _extract_domains(text)
+        sig["domains"] = len(sig["domains_set"])
+        sig["body"] = body
+        return sig
+
+    # ---------- sender chain (direct + forward origin + reply) ----------
+
+    def _peer_abs(self, peer):
+        if peer is None:
+            return 0
+        try:
+            cn = str(peer.getClass().getName())
+            if cn.endswith("TL_peerChannel"):
+                return int(peer.channel_id)
+            if cn.endswith("TL_peerChat"):
+                return int(peer.chat_id)
+            if cn.endswith("TL_peerUser"):
+                return int(peer.user_id)
+        except Exception:
+            pass
+        return 0
+
+    def _blame(self, mo):
+        ids = set()
+        names = []
+        try:
+            owner = mo.messageOwner
+        except Exception:
+            return ids, names
+        if owner is None:
+            return ids, names
+        try:
+            sid = int(mo.getSenderId())
+            if sid:
+                ids.add(abs(sid))
+        except Exception:
+            pass
+        try:
+            via = int(owner.via_bot_id or 0)
+            if via:
+                ids.add(via)
+        except Exception:
+            pass
+        try:
+            fwd = owner.fwd_from
+        except Exception:
+            fwd = None
+        if fwd is not None:
+            for attr in ("from_id", "saved_from_peer"):
+                try:
+                    pid = self._peer_abs(getattr(fwd, attr))
+                    if pid:
+                        ids.add(pid)
+                except Exception:
+                    pass
+            try:
+                if fwd.from_name:
+                    names.append(str(fwd.from_name))
+            except Exception:
+                pass
+        try:
+            ro = mo.replyMessageObject
+            if ro is not None:
+                rsid = int(ro.getSenderId())
+                if rsid:
+                    ids.add(abs(rsid))
+        except Exception:
+            pass
+        return ids, names
+
+    def _people_match(self, mo, entries, dialog_id=0):
+        ids_want, unames, names_want = entries
+        if not ids_want and not unames and not names_want:
+            return False
+        if dialog_id and abs(int(dialog_id)) in ids_want:
+            return True
+        ids, names = self._blame(mo)
+        if ids_want and (ids & ids_want):
+            return True
+        if names_want:
+            for n in names:
+                nl = n.lower()
+                for w in names_want:
+                    if w and w in nl:
+                        return True
+        if unames or names_want:
+            # Resolve blamed peers to compare usernames / titles.
+            if MessagesController is not None:
+                try:
+                    account = 0
+                    try:
+                        account = int(mo.currentAccount)
+                    except Exception:
+                        account = 0
+                    mc = MessagesController.getInstance(jint(account))
+                    for pid in list(ids):
+                        obj = None
+                        try:
+                            obj = mc.getUser(jlong(pid))
+                        except Exception:
+                            obj = None
+                        if obj is None:
+                            try:
+                                obj = mc.getChat(jlong(pid))
+                            except Exception:
+                                obj = None
+                        if obj is None:
+                            continue
+                        if unames:
+                            try:
+                                if str(obj.username or "").lower() in unames:
+                                    return True
+                            except Exception:
+                                pass
+                        title = ""
+                        try:
+                            title = str(obj.title or "")
+                        except Exception:
+                            pass
+                        if not title:
+                            try:
+                                title = ((str(obj.first_name or "") + " " + str(obj.last_name or "")).strip())
+                            except Exception:
+                                title = ""
+                        tl = title.lower()
+                        if tl:
+                            for w in names_want:
+                                if w and w in tl:
+                                    return True
+                except Exception:
+                    pass
+        return False
+
+    # ---------- the verdict ----------
+
+    def _bump(self, key):
+        try:
+            c = getattr(self, "_calls", None)
+            if c is None:
+                c = {}
+                self._calls = c
+            c[key] = int(c.get(key, 0)) + 1
+        except Exception:
+            pass
+
+    def _note_verdict(self, text):
+        try:
+            # Identical pass-notes flood the 30-entry window and
+            # push the interesting records out; keep one copy.
+            if str(text).startswith("放行"):
+                seen = getattr(self, "_noted_pass", None)
+                if seen is None:
+                    seen = set()
+                    self._noted_pass = seen
+                if str(text) in seen:
+                    return
+                seen.add(str(text))
+            v = getattr(self, "_verdicts", None)
+            if v is None:
+                v = []
+                self._verdicts = v
+            v.append(str(text))
+            while len(v) > 30:
+                v.pop(0)
+        except Exception:
+            pass
+
+    def _evaluate(self, mo, group=None, dialog_id=0):
+        """Returns (blocked, kind, detail). kind in
+        sponsored/sender/domain/rule/whitelist/none."""
+        if mo is None:
+            return (False, "none", "")
+        try:
+            owner = mo.messageOwner
+        except Exception:
+            owner = None
+        if owner is None:
+            return (False, "none", "")
+        # Service/action messages are never judged.
+        try:
+            if owner.action is not None:
+                return (False, "none", self._t("detail_service"))
+        except Exception:
+            pass
+        if not dialog_id:
+            try:
+                dialog_id = int(mo.getDialogId())
+            except Exception:
+                dialog_id = 0
+        # Verdict cache (per message id) — also stops the fingerprint
+        # registry from counting one message twice.
+        mid = 0
+        try:
+            mid = int(mo.getId())
+        except Exception:
+            mid = 0
+        cache_key = (dialog_id, mid) if mid else None
+        cache = getattr(self, "_verdict_cache", None)
+        if cache is None:
+            cache = {}
+            self._verdict_cache = cache
+        if cache_key is not None and cache_key in cache:
+            return cache[cache_key]
+
+        result = self._evaluate_fresh(mo, group, dialog_id, owner)
+        if cache_key is not None:
+            if len(cache) > 4000:
+                cache.clear()
+            cache[cache_key] = result
+        return result
+
+    def _evaluate_fresh(self, mo, group, dialog_id, owner):
+        # Sponsored: outright.
+        if bool(self.get_setting("af_sponsored", True)):
+            try:
+                if bool(mo.isSponsored()):
+                    self.sponsored_blocked = int(getattr(self, "sponsored_blocked", 0)) + 1
+                    return (True, "sponsored", self._t("detail_sponsored"))
+            except Exception:
+                pass
+        # Blocked sender chain.
+        if self._people_match(mo, self._blocked_entries(), dialog_id):
+            self.sender_hides = int(getattr(self, "sender_hides", 0)) + 1
+            return (True, "sender", self._t("detail_sender"))
+        # Private gate: nothing at all in private chats unless enabled.
+        if dialog_id and dialog_id > 0 and not bool(self.get_setting("af_private", False)):
+            return (False, "none", self._t("detail_private"))
+        # Whitelist exempts the domain + rule layers.
+        if self._people_match(mo, self._white_entries(), dialog_id):
+            return (False, "whitelist", self._t("detail_whitelist"))
+        sig = self._analyze(mo, group)
+        text = sig.get("text", "")
+        # Domain blacklist.
+        bad_domains = self._domains()
+        if bad_domains and (sig.get("domains_set") or set()):
+            hit = (sig["domains_set"] & bad_domains)
+            if hit:
+                self.domain_hides = int(getattr(self, "domain_hides", 0)) + 1
+                return (True, "domain", self._t("detail_domain") % "/".join(sorted(hit)))
+        # Hard rules backstop.
+        pats = self._patterns()
+        if pats and text:
+            for p in pats:
+                try:
+                    if p.search(text) is not None:
+                        self.rule_hides = int(getattr(self, "rule_hides", 0)) + 1
+                        return (True, "rule", self._t("detail_rule") % str(p.pattern)[:30])
+                except Exception:
+                    pass
+        self.passed = int(getattr(self, "passed", 0)) + 1
+        preview = (text or "").replace("\n", " ")[:60]
+        return (False, "none", self._t("detail_none") % preview)
+
+    def _is_blocked(self, mo, group=None, dialog_id=0):
+        blocked, kind, detail = self._evaluate(mo, group, dialog_id)
+        if blocked:
+            try:
+                mid = int(mo.getId())
+            except Exception:
+                mid = 0
+            self._note_verdict(self._t("verdict_blocked") % (kind, mid, detail))
+        return blocked
+
+    # ---------- drop mode (messagesDidLoad / processNewMessages) ----------
+
+    def _droppable(self, mo):
+        try:
+            owner = mo.messageOwner
+            if owner is None:
+                return False
+            if owner.action is not None:
+                return False
+        except Exception:
+            return False
+        try:
+            if int(mo.type) == 1:  # date object in this codebase family
+                return False
+        except Exception:
+            pass
+        return True
+
+    def _drop_from_list(self, mess_list, dialog_id=0, allow_empty=True,
+                        spare_newest=False):
+        """Remove blocked messages from a Java ArrayList in place.
+        Albums fall as a unit. Returns removed message ids.
+        allow_empty=False (load/arrival paths): if EVERY item in
+        the page would be dropped, drop nothing — a fully-emptied
+        page makes ChatActivity think the load failed and re-fetch
+        the same range forever (the endless spinner under an
+        all-ads stretch). The render path then hides/purges them
+        after they land, which the loader tolerates fine.
+        spare_newest=True (load/arrival paths): the newest blocked
+        message (and its album) is left in the page on purpose.
+        ChatActivity advances the read marker to the newest id it
+        actually receives; if the top ads are dropped before it
+        sees them, they stay "unread" forever — invisible in the
+        chat, yet counted by the folder unread badges. Sparing the
+        newest one lets the marker pass over everything below it;
+        the render purge removes the spared message right after
+        it lands."""
+        if mess_list is None:
+            return []
+        try:
+            n = int(mess_list.size())
+        except Exception:
+            return []
+        items = []
+        for i in range(n):
+            try:
+                items.append(mess_list.get(jint(i)))
+            except Exception:
+                items.append(None)
+        # Group by grouped_id.
+        groups = {}
+        order = []
+        for m in items:
+            if m is None:
+                continue
+            gid = 0
+            try:
+                gid = int(m.messageOwner.grouped_id or 0)
+            except Exception:
+                gid = 0
+            key = gid if gid else ("single", id(m))
+            if key not in groups:
+                groups[key] = []
+                order.append(key)
+            groups[key].append(m)
+        removed_ids = []
+        removed_objs = set()
+        for key in order:
+            members = groups[key]
+            primary = members[0]
+            if not self._droppable(primary):
+                continue
+            fake_group = None
+            if len(members) > 1:
+                class _G(object):
+                    pass
+                g = _G()
+                class _L(object):
+                    def __init__(self, arr):
+                        self._arr = arr
+
+                    def size(self):
+                        return len(self._arr)
+
+                    def get(self, i):
+                        return self._arr[int(i)]
+                g.messages = _L(members)
+                fake_group = g
+            if self._is_blocked(primary, fake_group, dialog_id):
+                for m in members:
+                    removed_objs.add(id(m))
+                    try:
+                        removed_ids.append(int(m.getId()))
+                    except Exception:
+                        pass
+        if not removed_objs:
+            return []
+        if spare_newest:
+            try:
+                by_objid = {}
+                for m in items:
+                    if m is not None:
+                        by_objid[id(m)] = m
+                newest = None
+                newest_id = None
+                for oid in removed_objs:
+                    m = by_objid.get(oid)
+                    if m is None:
+                        continue
+                    mid = int(m.getId())
+                    if newest_id is None or mid > newest_id:
+                        newest_id = mid
+                        newest = m
+                if newest is not None:
+                    gid = 0
+                    try:
+                        gid = int(newest.messageOwner.grouped_id or 0)
+                    except Exception:
+                        gid = 0
+                    keep = set()
+                    keep_msg_ids = set()
+                    for oid in removed_objs:
+                        m = by_objid.get(oid)
+                        if m is None:
+                            continue
+                        mgid = 0
+                        try:
+                            mgid = int(m.messageOwner.grouped_id or 0)
+                        except Exception:
+                            mgid = 0
+                        if m is newest or (gid and mgid == gid):
+                            keep.add(oid)
+                            try:
+                                keep_msg_ids.add(int(m.getId()))
+                            except Exception:
+                                pass
+                    if keep:
+                        removed_objs = set(o for o in removed_objs
+                                           if o not in keep)
+                        removed_ids = [i for i in removed_ids
+                                       if i not in keep_msg_ids]
+                    if not removed_objs:
+                        return []
+            except Exception as e:
+                _log("spare newest: %s" % e)
+        if not allow_empty:
+            total = 0
+            for m in items:
+                if m is not None:
+                    total += 1
+            if total and len(removed_objs) >= total:
+                return []
+        # Rebuild the list in place, preserving order of survivors.
+        try:
+            survivors = [m for m in items if m is not None and id(m) not in removed_objs]
+            mess_list.clear()
+            for m in survivors:
+                mess_list.add(m)
+        except Exception as e:
+            _log("drop rebuild: %s" % e)
+            return []
+        return removed_ids
+
+    def _extract_varargs(self, param):
+        args = param.args
+        if args is None:
+            return None
+        try:
+            if len(args) == 3:
+                va = args[2]
+                try:
+                    if va is not None and hasattr(va, "__len__"):
+                        return va
+                except Exception:
+                    pass
+                return va
+            if len(args) > 3:
+                return args[2:]
+        except Exception:
+            pass
+        return None
+
+    def _generic_load_before(self, param):
+        """Fallback for bases (like the AyuGram tree) where there is
+        no separate didReceivedNotification_messagesDidLoad method:
+        ChatActivity.didReceivedNotification(int, int, Object...)
+        receives every notification, and messagesDidLoad is just one
+        id. Compare against NotificationCenter.messagesDidLoad read
+        at load; if that read failed, accept the call when the
+        varargs look like a messagesDidLoad payload (list at [2],
+        mode at [14])."""
+        try:
+            nid = int(param.args[0])
+        except Exception:
+            return
+        known = getattr(self, "_nc_messages_did_load", None)
+        if known is not None and nid != known:
+            return
+        if known is None:
+            va = self._extract_varargs(param)
+            if va is None:
+                return
+            try:
+                _ = va[2].size()
+                _ = int(va[14])
+            except Exception:
+                return
+        self._load_before(param)
+
+    def _load_before(self, param):
+        self._bump("load")
+        if not bool(self.get_setting("af_enabled", True)):
+            return
+        if not bool(self.get_setting("af_drop", True)):
+            return
+        va = self._extract_varargs(param)
+        if va is None:
+            return
+        try:
+            mess_arr = va[2]
+            mode = int(va[14])
+        except Exception:
+            return
+        if mode != 0:
+            return
+        try:
+            dialog_id = int(va[0])
+        except Exception:
+            dialog_id = 0
+        self._drop_from_list(mess_arr, dialog_id, allow_empty=False,
+                             spare_newest=True)
+        if dialog_id:
+            # The spared newest blocked message lands in the chat's
+            # list when ChatActivity consumes this page (right after
+            # this hook returns). Purge it once it has landed.
+            try:
+                _chat = (getattr(self, "_chats_by_dialog", None) or {}).get(dialog_id)
+                if _chat is not None:
+                    self._schedule_purge(_chat, force=True, delay_ms=250)
+                    self._schedule_purge(_chat, force=True, delay_ms=1500)
+            except Exception:
+                pass
+        if dialog_id:
+            try:
+                for i in range(int(mess_arr.size())):
+                    m0 = mess_arr.get(jint(i))
+                    if m0 is not None and self._droppable(m0):
+                        b0, _k0, _d0 = self._evaluate(m0, None, dialog_id)
+                        if not b0:
+                            self._remember_good_single(dialog_id, m0)
+                            break
+            except Exception:
+                pass
+
+    def _new_messages_before(self, param):
+        self._bump("newmsg")
+        if not bool(self.get_setting("af_enabled", True)):
+            return
+        if not bool(self.get_setting("af_drop", True)):
+            return
+        try:
+            arr = param.args[0]
+        except Exception:
+            return
+        chat = param.thisObject
+        dialog_id = 0
+        if chat is not None:
+            self._track_chat(chat)
+            try:
+                dialog_id = int(get_private_field(chat, "dialog_id"))
+            except Exception:
+                dialog_id = 0
+        self._drop_from_list(arr, dialog_id, allow_empty=False,
+                             spare_newest=True)
+        if chat is not None:
+            try:
+                self._schedule_purge(chat, force=True, delay_ms=250)
+            except Exception:
+                pass
+
+    # ---------- render hide (adapter) ----------
+
+    def _gf(self, obj, name):
+        """Field access with two strategies: hook_utils'
+        get_private_field (hierarchy search), then plain Chaquopy
+        attribute access (works for public fields, which most of
+        these are in the Telegram codebase)."""
+        if obj is None:
+            return None
+        try:
+            v = get_private_field(obj, name)
+            if v is not None:
+                return v
+        except Exception:
+            pass
+        try:
+            return getattr(obj, name)
+        except Exception:
+            return None
+
+    def _resolve_adapter_message(self, adapter, position):
+        start = self._gf(adapter, "messagesStartRow")
+        end = self._gf(adapter, "messagesEndRow")
+        if start is None or end is None:
+            if int(getattr(self, "_resolve_fail_notes", 0)) < 3:
+                self._resolve_fail_notes = int(getattr(self, "_resolve_fail_notes", 0)) + 1
+                self._note_verdict(self._t("resolve_fail_1"))
+            return None, None
+        start = int(start)
+        end = int(end)
+        if position < start or position >= end:
+            return None, None
+        outer = self._gf(adapter, "this$0")
+        lst = None
+        if bool(self._gf(adapter, "isFrozen")):
+            lst = self._gf(adapter, "frozenMessages")
+        elif bool(self._gf(adapter, "isFiltered")):
+            lst = self._gf(adapter, "filteredMessages")
+        elif outer is not None:
+            lst = self._gf(outer, "messages")
+        if lst is None:
+            if int(getattr(self, "_resolve_fail_notes", 0)) < 3:
+                self._resolve_fail_notes = int(getattr(self, "_resolve_fail_notes", 0)) + 1
+                self._note_verdict(self._t("resolve_fail_2"))
+            return None, outer
+        try:
+            idx = position - start
+            if idx < 0 or idx >= int(lst.size()):
+                return None, outer
+            return lst.get(jint(idx)), outer
+        except Exception as e:
+            if int(getattr(self, "_resolve_fail_notes", 0)) < 3:
+                self._resolve_fail_notes = int(getattr(self, "_resolve_fail_notes", 0)) + 1
+                self._note_verdict(self._t("resolve_fail_3") % (e,))
+            return None, outer
+
+    def _view_type_after(self, param):
+        self._bump("view")
+        if not bool(self.get_setting("af_enabled", True)):
+            return
+        # NOTE: no early return when the client's own code already
+        # produced the -1000 view type — on this build -1000 alone
+        # does not hide the row (v1.1.4), so a blocked row must
+        # still get its physical purge scheduled below.
+        adapter = param.thisObject
+        try:
+            position = int(param.args[0])
+        except Exception:
+            return
+        mo, outer = self._resolve_adapter_message(adapter, position)
+        if outer is not None:
+            self._track_chat(outer)
+        if mo is None:
+            return
+        dialog_id = 0
+        if outer is not None:
+            try:
+                dialog_id = int(self._gf(outer, "dialog_id") or 0)
+            except Exception:
+                dialog_id = 0
+        # Group / primary like the adapter itself.
+        group = None
+        primary = mo
+        gid = 0
+        try:
+            gid = int(mo.messageOwner.grouped_id or 0)
+        except Exception:
+            gid = 0
+        if gid and outer is not None:
+            try:
+                group = outer.getGroup(jlong(gid))
+            except Exception:
+                group = None
+            if group is None:
+                try:
+                    group = outer.getValidGroupedMessage(mo)
+                except Exception:
+                    group = None
+            if group is not None:
+                try:
+                    p = group.findPrimaryMessageObject()
+                    if p is not None:
+                        primary = p
+                except Exception:
+                    pass
+        # Sender verdict applies to the row item itself too.
+        blocked = False
+        for target, grp in ((mo, None), (primary, group)):
+            b, kind, detail = self._evaluate(target, grp, dialog_id)
+            try:
+                mid = int(target.getId())
+            except Exception:
+                mid = 0
+            if b:
+                self._note_verdict(self._t("verdict_blocked") % (kind, mid, detail))
+                blocked = True
+                break
+            else:
+                self._note_verdict(self._t("verdict_passed") % (mid, detail))
+        if not blocked and dialog_id:
+            self._remember_good_single(dialog_id, mo)
+        if blocked:
+            try:
+                param.setResult(jint(_HIDE_VIEW_TYPE))
+            except Exception as e:
+                _log("setResult: %s" % e)
+            # Do not rely on the -1000 view type alone: on this
+            # build a blocked row was still drawn. Physically purge
+            # the chat's loaded list (debounced per rules version).
+            if outer is not None:
+                self._schedule_purge(outer)
+
+    # ---------- "add rule" from the text-selection menu ----------
+    # The user asked for the entry in the FIG.1 UI: the floating
+    # selection toolbar (复制/引用/翻译/全选) shown while text is
+    # selected inside a message — NOT in the message options menu
+    # (fig.2, removed in this version at his word: "图二没有用处").
+    # Verified in the AyuGram4A tree (org.telegram.ui.Cells.
+    # TextSelectionHelper, this fork's package): the toolbar menu
+    # is built by an anonymous ActionMode.Callback created in
+    # TextSelectionHelper.createActionCallback(); onCreateActionMode
+    # adds copy/selectAll/TRANSLATE, clicks dispatch through
+    # onActionItemClicked, and the helper exposes the selection via
+    # getSelectedText() + selectionStart/selectionEnd fields.
+    # The callback class is anonymous (its $N name is not stable),
+    # so it is discovered at runtime: an after-hook on
+    # createActionCallback unwraps the Callback2 wrapper's captured
+    # val$callback, reads the real class name via getClass(), and
+    # hooks that class's two menu methods. Our item carries a
+    # unique id and order 10, so the helper's index-based menu
+    # handling (getItem(1)/getItem(2)) is undisturbed.
+
+    def _bulletin_info(self, text):
+        try:
+            if BulletinHelper is not None:
+                BulletinHelper.show_info(str(text))
+                return
+        except Exception:
+            pass
+        _log("info: %s" % text)
+
+    def _bulletin_error(self, text):
+        try:
+            if BulletinHelper is not None:
+                BulletinHelper.show_error(str(text))
+                return
+        except Exception:
+            pass
+        _log("error: %s" % text)
+
+    def _append_rule_from_snippet(self, snippet):
+        try:
+            snippet = re.sub(r"\s+", " ", str(snippet or "")).strip()
+            if not snippet:
+                self._bulletin_error(self._t("bulletin_no_text"))
+                return False
+            if len(snippet) > 500:
+                snippet = snippet[:500]
+            parts = [re.escape(p) for p in snippet.split(" ") if p]
+            pattern = r"\s+".join(parts)
+            existing = str(self.get_setting("af_rules", "") or "")
+            # The user's rule list is ONE line, alternatives split
+            # by "|" — append in exactly that format ("|" + keyword),
+            # as he prescribed. The previous version appended on a
+            # new line; that separator is fragile (the settings page
+            # round-trip can eat the newline, gluing the keyword
+            # onto the previous rule where it can never match),
+            # while "|" survives any such round-trip.
+            known = []
+            for ln in existing.split("\n"):
+                known.extend(p.strip() for p in ln.split("|"))
+            if pattern in known:
+                self._bulletin_info(self._t("bulletin_dup") + snippet[:30])
+                return False
+            base = existing.strip()
+            if base:
+                new_val = base + pattern if base.endswith("|") else base + "|" + pattern
+            else:
+                new_val = pattern
+            self.set_setting("af_rules", new_val)
+            self._invalidate_and_refresh(force=True)
+            shown = snippet[:40] + ("…" if len(snippet) > 40 else "")
+            self._bulletin_info(self._t("bulletin_added") + shown)
+            return True
+        except Exception as e:
+            _log("append rule: %s" % e)
+            self._bulletin_error(self._t("bulletin_add_fail") + str(e)[:60])
+            return False
+
+    def _sel_discover(self, result):
+        if getattr(self, "_sel_ready", False) or result is None:
+            return
+        target = result
+        try:
+            inner = get_private_field(result, "val$callback")
+            if inner is not None:
+                target = inner
+        except Exception:
+            pass
+        try:
+            cls_name = str(target.getClass().getName())
+        except Exception:
+            return
+        if not cls_name or "TextSelectionHelper" not in cls_name:
+            _log("sel discover: unexpected class %s" % cls_name)
+            return
+        plugin = self
+
+        class SelCreateHook(MethodHook):
+            def after_hooked_method(self, param):
+                try:
+                    plugin._sel_on_create(param.args)
+                except Exception as e:
+                    _log("sel create: %s" % e)
+
+        class SelClickHook(MethodHook):
+            def before_hooked_method(self, param):
+                try:
+                    plugin._sel_on_click(param)
+                except Exception as e:
+                    _log("sel click: %s" % e)
+        hooks = (SelCreateHook(), SelClickHook())
+        self._sel_hooks = hooks
+        ok = False
+        try:
+            proxy = find_class(cls_name)
+            if proxy is not None:
+                r1 = self.hook_all_methods(proxy, "onCreateActionMode", hooks[0])
+                r2 = self.hook_all_methods(proxy, "onActionItemClicked", hooks[1])
+                ok = bool(r1) and bool(r2)
+        except Exception as e:
+            _log("sel hook: %s" % e)
+        if ok:
+            self._sel_ready = True
+            self._sel_class = cls_name
+            _log("selection hooks on %s" % cls_name)
+
+    def _sel_on_create(self, args):
+        self._bump("selmenu")
+        try:
+            menu = args[1]
+            if menu is None:
+                return
+            try:
+                if menu.findItem(jint(_SEL_ITEM_ID)) is not None:
+                    return
+            except Exception:
+                pass
+            menu.add(jint(0), jint(_SEL_ITEM_ID), jint(10), self._t("menu_add_rule"))
+        except Exception as e:
+            _log("sel add item: %s" % e)
+
+    def _sel_on_click(self, param):
+        try:
+            args = param.args
+            item = args[1]
+            if int(item.getItemId()) != _SEL_ITEM_ID:
+                return
+            self._bump("selclick")
+            text = ""
+            helper = None
+            try:
+                helper = get_private_field(param.thisObject, "this$0")
+            except Exception:
+                helper = None
+            if helper is not None:
+                try:
+                    t = helper.getSelectedText()
+                    if t is not None:
+                        text = str(t)
+                except Exception:
+                    text = ""
+                if not text:
+                    try:
+                        s = int(get_private_field(helper, "selectionStart"))
+                        e = int(get_private_field(helper, "selectionEnd"))
+                        view = get_private_field(helper, "selectedView")
+                        mo = view.getMessageObject()
+                        full = str(mo.messageOwner.message or "")
+                        if 0 <= s < e <= len(full):
+                            text = full[s:e]
+                    except Exception:
+                        text = ""
+            if text and str(text).strip():
+                self._append_rule_from_snippet(text)
+            else:
+                self._bulletin_error(self._t("bulletin_no_text"))
+            try:
+                args[0].finish()
+            except Exception:
+                pass
+            try:
+                param.setResult(True)
+            except Exception:
+                pass
+        except Exception as e:
+            _log("sel click: %s" % e)
+
+    # ---------- dialog list fallback (DialogCell swap) ----------
+    # Ported from the user's Nagram XF plugin, where this exact
+    # mechanism is verified on-device: DialogCell.update(int,
+    # boolean) is hooked; before the bind, if the dialog's latest
+    # message (MessagesController.dialogMessage) is blocked, the
+    # map entry is temporarily swapped for the newest UNFILTERED
+    # message list the plugin has seen for that dialog (learned
+    # from binds, page loads and chat renders, and persisted as a
+    # snapshot so previews survive restarts); the after-hook
+    # restores the original entry. If no clean message is known, a
+    # synthesized preview carrying the filtered message's real date
+    # shows "最新消息已被过滤" instead of a blank row. The
+    # database, unread counts and notifications are never touched.
+
+    def _note_list(self, text):
+        try:
+            v = getattr(self, "_list_log", None)
+            if v is None:
+                v = []
+                self._list_log = v
+            v.append(str(text))
+            if len(v) > 12:
+                del v[:len(v) - 12]
+        except Exception:
+            pass
+
+    def _track_dialog_cell(self, cell):
+        if cell is None:
+            return
+        try:
+            cells = getattr(self, "_live_cells", None)
+            if cells is None:
+                cells = {}
+                self._live_cells = cells
+            cells[id(cell)] = cell
+            while len(cells) > 40:
+                cells.pop(next(iter(cells)), None)
+        except Exception:
+            pass
+
+    def _refresh_dialog_cells(self):
+        cells = getattr(self, "_live_cells", None) or {}
+        for key, cell in list(cells.items()):
+            try:
+                cell.update(jint(0), False)
+            except Exception:
+                try:
+                    cell.update(jint(0))
+                except Exception:
+                    cells.pop(key, None)
+
+    def _text_matches(self, text):
+        if not text:
+            return False
+        for p in self._patterns():
+            try:
+                if p.search(text) is not None:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _purge_snapshots(self):
+        try:
+            snap_map = getattr(self, "_good_snap", None)
+            if not snap_map:
+                return
+            pats = self._patterns()
+            if not pats:
+                return
+            bad = []
+            for k, v in list(snap_map.items()):
+                if not isinstance(v, list) or len(v) < 3:
+                    continue
+                check = str(v[5]) if len(v) > 5 and v[5] else str(v[2])
+                if check.strip() in _PLACEHOLDER_ALL or self._text_matches(check):
+                    bad.append(k)
+            if bad:
+                for k in bad:
+                    snap_map.pop(k, None)
+                try:
+                    self.set_setting("af_good_json", json.dumps(snap_map))
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _snapshot_of(self, mo):
+        try:
+            owner = mo.messageOwner
+            text = ""
+            try:
+                t = mo.messageText
+                if t:
+                    text = str(t)
+            except Exception:
+                pass
+            if not text:
+                try:
+                    c = mo.caption
+                    if c:
+                        text = str(c)
+                except Exception:
+                    pass
+            text = text.replace("\n", " ").strip()[:200]
+            kind = ""
+            fid = 0
+            try:
+                f = owner.from_id
+                if f is not None:
+                    cn = str(f.getClass().getName())
+                    if cn.endswith("TL_peerChannel"):
+                        kind, fid = "c", int(f.channel_id)
+                    elif cn.endswith("TL_peerChat"):
+                        kind, fid = "g", int(f.chat_id)
+                    elif cn.endswith("TL_peerUser"):
+                        kind, fid = "u", int(f.user_id)
+            except Exception:
+                pass
+            match_text = ""
+            try:
+                match_text = str(self._analyze(mo).get("text", "") or "")[:600]
+            except Exception:
+                match_text = ""
+            return [int(owner.id), int(owner.date), text, kind, fid, match_text]
+        except Exception:
+            return None
+
+    def _save_snapshot(self, dialog_id, mo):
+        try:
+            snap = self._snapshot_of(mo)
+            if snap is None:
+                return
+            store = getattr(self, "_good_snap", None)
+            if store is None:
+                store = {}
+                self._good_snap = store
+            key = str(dialog_id)
+            old = store.get(key)
+            if old is not None and snap[0] >= 0 and int(old[0]) >= snap[0]:
+                return
+            store[key] = snap
+            if len(store) > 120:
+                for k in list(store.keys())[:len(store) - 120]:
+                    store.pop(k, None)
+            # Persist at most once per 15 s: set_setting on the
+            # UI thread during a list fling is exactly the kind of
+            # repeated disk write that stacks up into an ANR. The
+            # in-memory copy is always current; the dirty flag is
+            # flushed on rule changes and on unload.
+            import time as _time
+            now = _time.time()
+            last = float(getattr(self, "_snap_last_write", 0) or 0)
+            if now - last < 15:
+                self._snap_dirty = True
+                return
+            self._snap_last_write = now
+            self._snap_dirty = False
+            try:
+                self.set_setting("af_good_json", json.dumps(store))
+            except Exception:
+                pass
+        except Exception as e:
+            _log("save_snapshot: %s" % e)
+
+    def _flush_snapshots(self):
+        try:
+            if not getattr(self, "_snap_dirty", False):
+                return
+            store = getattr(self, "_good_snap", None)
+            if store is None:
+                return
+            import time as _time
+            self._snap_last_write = _time.time()
+            self._snap_dirty = False
+            self.set_setting("af_good_json", json.dumps(store))
+        except Exception:
+            pass
+
+    def _remember_good(self, dialog_id, mess_list):
+        try:
+            if mess_list is None or int(mess_list.size()) == 0:
+                return
+            first = mess_list.get(0)
+            try:
+                ft = first.messageText
+                if ft is not None and str(ft).strip() in _PLACEHOLDER_ALL:
+                    return
+            except Exception:
+                pass
+            new_id = int(first.getId())
+            store = getattr(self, "_last_good", None)
+            if store is None:
+                store = {}
+                self._last_good = store
+            old = store.get(dialog_id)
+            if old is not None:
+                try:
+                    if int(old.get(0).getId()) >= new_id and new_id >= 0:
+                        return
+                except Exception:
+                    pass
+            store[dialog_id] = mess_list
+            if len(store) > 300:
+                for k in list(store.keys())[:150]:
+                    store.pop(k, None)
+            self._save_snapshot(dialog_id, first)
+        except Exception as e:
+            _log("remember_good: %s" % e)
+
+    def _remember_good_single(self, dialog_id, mo):
+        if JArrayList is None or mo is None:
+            return
+        try:
+            single = JArrayList()
+            single.add(mo)
+            self._remember_good(dialog_id, single)
+        except Exception:
+            pass
+
+    def _build_preview(self, orig_mo, account, text, date, mid, from_peer=None):
+        global _TLMessageCls, _MessageObjectCls
+        try:
+            if _TLMessageCls is None:
+                _TLMessageCls = jclass("org.telegram.tgnet.TLRPC$TL_message")
+                _MessageObjectCls = jclass("org.telegram.messenger.MessageObject")
+            owner = orig_mo.messageOwner
+            m = _TLMessageCls()
+            m.id = jint(int(mid))
+            m.date = jint(int(date))
+            m.message = str(text)
+            m.peer_id = owner.peer_id
+            if from_peer is not None:
+                m.from_id = from_peer
+            else:
+                try:
+                    m.from_id = owner.from_id
+                except Exception:
+                    pass
+            try:
+                m.post = bool(owner.post)
+            except Exception:
+                pass
+            return _MessageObjectCls(jint(account), m, False, False)
+        except Exception as e:
+            _log("build preview: %s" % e)
+            return None
+
+    def _make_placeholder(self, orig_mo, account):
+        try:
+            owner = orig_mo.messageOwner
+            return self._build_preview(orig_mo, account,
+                                       text=self._t("placeholder"),
+                                       date=int(owner.date),
+                                       mid=int(owner.id))
+        except Exception as e:
+            _log("placeholder: %s" % e)
+            return None
+
+    def _make_snapshot_placeholder(self, snap, current_first, account):
+        try:
+            from_peer = None
+            kind = snap[3]
+            fid = int(snap[4])
+            if kind and fid:
+                names = {"u": ("TL_peerUser", "user_id"),
+                         "c": ("TL_peerChannel", "channel_id"),
+                         "g": ("TL_peerChat", "chat_id")}
+                pair = names.get(kind)
+                if pair is not None:
+                    cls = _PeerClasses.get(kind)
+                    if cls is None:
+                        cls = jclass("org.telegram.tgnet.TLRPC$" + pair[0])
+                        _PeerClasses[kind] = cls
+                    p = cls()
+                    setattr(p, pair[1], jlong(fid))
+                    from_peer = p
+            return self._build_preview(current_first, account,
+                                       text=str(snap[2]),
+                                       date=int(snap[1]),
+                                       mid=int(snap[0]),
+                                       from_peer=from_peer)
+        except Exception as e:
+            _log("snapshot placeholder: %s" % e)
+            return None
+
+    def _list_matches(self, mess_list, dialog_id):
+        try:
+            n = int(mess_list.size())
+        except Exception:
+            return False
+        for i in range(n):
+            try:
+                blocked, _kind, _detail = self._evaluate(mess_list.get(i), None, dialog_id)
+                if blocked:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _dialog_before(self, cell, args):
+        if getattr(self, "_in_dialog", False):
+            return
+        self._in_dialog = True
+        try:
+            self._dialog_before_inner(cell, args)
+        finally:
+            self._in_dialog = False
+
+    def _dialog_before_inner(self, cell, args):
+        self._bump("dialog")
+        self._track_dialog_cell(cell)
+        if not bool(self.get_setting("af_enabled", True)):
+            return
+        if not bool(self.get_setting("af_dialog_list", True)):
+            return
+        _be = self._blocked_entries()
+        if not self._patterns() and not self._domains() and not _be[0] and not _be[1] and not _be[2]:
+            return
+        if args is None or len(args) != 2:
+            return
+        try:
+            mask = int(args[0])
+        except Exception:
+            return
+        if mask != 0:
+            return
+        try:
+            if bool(self._gf(cell, "isTopic")):
+                return
+        except Exception:
+            pass
+        try:
+            if cell.isFolderCell():
+                return
+        except Exception:
+            pass
+        try:
+            dialog_id = int(self._gf(cell, "currentDialogId") or 0)
+            account = int(self._gf(cell, "currentAccount") or 0)
+        except Exception:
+            return
+        if dialog_id == 0:
+            return
+        if dialog_id > 0 and not bool(self.get_setting("af_private", False)):
+            return
+        if MessagesController is None or JArrayList is None:
+            return
+        try:
+            mc = MessagesController.getInstance(jint(account))
+            dm = mc.dialogMessage
+            current = dm.get(jlong(dialog_id))
+        except Exception as e:
+            _log("dialog read: %s" % e)
+            return
+        if current is None:
+            return
+        try:
+            if int(current.size()) == 0:
+                return
+        except Exception:
+            return
+        swapping = getattr(self, "_swapping", None)
+        if swapping is None:
+            swapping = set()
+            self._swapping = swapping
+        if dialog_id in swapping:
+            return
+        self.dialog_binds = int(getattr(self, "dialog_binds", 0)) + 1
+        # Verdict memo: binds fire constantly while the list
+        # scrolls; re-judging the same latest message every time
+        # is wasted UI-thread work. The memo is keyed by the
+        # latest message id and invalidated with the rules.
+        try:
+            first_id = int(current.get(0).getId())
+        except Exception:
+            first_id = 0
+        version = int(getattr(self, "_rules_version", 0))
+        memo = getattr(self, "_dlg_memo", None)
+        if memo is None or int(getattr(self, "_dlg_memo_ver", -1)) != version:
+            memo = {}
+            self._dlg_memo = memo
+            self._dlg_memo_ver = version
+        hit = memo.get(dialog_id)
+        if hit is not None and hit[0] == first_id:
+            blocked = hit[1]
+        else:
+            blocked = self._list_matches(current, dialog_id)
+            if len(memo) > 500:
+                memo.clear()
+            memo[dialog_id] = (first_id, blocked)
+        if not blocked:
+            self._remember_good(dialog_id, current)
+            return
+        good_store = getattr(self, "_last_good", None) or {}
+        good = good_store.get(dialog_id)
+        try:
+            replacement = JArrayList()
+            if good is not None:
+                for i in range(int(good.size())):
+                    replacement.add(good.get(i))
+                self._note_list(self._t("list_note_good") % dialog_id)
+            else:
+                try:
+                    first = current.get(0)
+                except Exception:
+                    first = None
+                if first is not None:
+                    ph = None
+                    snap_store = getattr(self, "_good_snap", None) or {}
+                    snap = snap_store.get(str(dialog_id))
+                    if snap is not None and str(snap[2]).strip() in _PLACEHOLDER_ALL:
+                        snap = None
+                    snap_hit = False
+                    if snap is not None:
+                        snap_check = ""
+                        try:
+                            snap_check = str(snap[5]) if len(snap) > 5 and snap[5] else str(snap[2])
+                        except Exception:
+                            snap_check = str(snap[2])
+                        if self._text_matches(snap_check):
+                            snap_hit = True
+                            snap = None
+                    if snap is not None:
+                        ph = self._make_snapshot_placeholder(snap, first, account)
+                    if ph is not None:
+                        self._note_list(self._t("list_note_snap") % (dialog_id, str(snap[2])[:16]))
+                    else:
+                        if snap is not None or snap_hit:
+                            self._note_list(self._t("list_note_snap_fail") % dialog_id)
+                        else:
+                            self._note_list(self._t("list_note_none") % dialog_id)
+                        ph = self._make_placeholder(first, account)
+                    if ph is not None:
+                        replacement.add(ph)
+        except Exception as e:
+            _log("dialog replacement: %s" % e)
+            return
+        swaps = getattr(self, "_swaps", None)
+        if swaps is None:
+            swaps = {}
+            self._swaps = swaps
+        swaps[id(cell)] = (dm, dialog_id, current)
+        swapping.add(dialog_id)
+        try:
+            dm.put(jlong(dialog_id), replacement)
+            self.dialog_swaps = int(getattr(self, "dialog_swaps", 0)) + 1
+        except Exception as e:
+            swaps.pop(id(cell), None)
+            swapping.discard(dialog_id)
+            _log("dialog swap: %s" % e)
+
+    def _dialog_after(self, cell):
+        swaps = getattr(self, "_swaps", None) or {}
+        stash = swaps.pop(id(cell), None)
+        if stash is None:
+            return
+        dm, dialog_id, original = stash
+        swapping = getattr(self, "_swapping", None)
+        if swapping is not None:
+            swapping.discard(dialog_id)
+        try:
+            dm.put(jlong(dialog_id), original)
+        except Exception as e:
+            _log("dialog restore: %s" % e)
+
+    # ---------- AyuFilter piggyback ----------
+
+    def _ayu_filter_before(self, param):
+        self._bump("ayu")
+        if not bool(self.get_setting("af_enabled", True)):
+            return
+        try:
+            mo = param.args[0]
+            group = param.args[1] if len(param.args) > 1 else None
+        except Exception:
+            return
+        if mo is None:
+            return
+        if self._is_blocked(mo, group, 0):
+            try:
+                param.setResult(True)
+            except Exception as e:
+                _log("ayu setResult: %s" % e)
+
+    # ---------- lifecycle ----------
+
+    def on_plugin_load(self):
+        self.rule_hides = 0
+        self.domain_hides = 0
+        self.sender_hides = 0
+        self.sponsored_blocked = 0
+        self.passed = 0
+        self.refresh_count = 0
+        self._verdicts = []
+        self._verdict_cache = {}
+        self._noted_pass = set()
+        self._live_chats = {}
+        self._chat_refreshed = {}
+        self._rules_version = 0
+        self._applied_sig = None
+        self._pat_sig = None
+        self._pat_cache = []
+        self._dom_sig = None
+        self._dom_cache = set()
+        self._blocked_sig = None
+        self._blocked_cache = (set(), [], [])
+        self._white_sig = None
+        self._white_cache = (set(), [], [])
+        self._calls = {}
+        self._resolve_fail_notes = 0
+        self.dialog_binds = 0
+        self.dialog_swaps = 0
+        self._list_log = []
+        self._last_good = {}
+        self._swaps = {}
+        self._swapping = set()
+        self._live_cells = {}
+        self._good_snap = {}
+        try:
+            raw_snap = self.get_setting("af_good_json", "")
+            if raw_snap:
+                data = json.loads(str(raw_snap))
+                if isinstance(data, dict):
+                    self._good_snap = data
+        except Exception:
+            self._good_snap = {}
+        try:
+            bad = [k for k, v in self._good_snap.items()
+                   if isinstance(v, list) and len(v) >= 3 and str(v[2]).strip() in _PLACEHOLDER_ALL]
+            if bad:
+                for k in bad:
+                    self._good_snap.pop(k, None)
+                self.set_setting("af_good_json", json.dumps(self._good_snap))
+        except Exception:
+            pass
+        plugin = self
+        hooked = []
+        self._hook_errors = []
+        _diag = self._hook_errors
+
+        # Hook registration — v1.1.2. On this SDK, find_class
+        # returns a Chaquopy type proxy with NO reflection methods
+        # (proven on-device: getDeclaredMethods -> AttributeError,
+        # and java_class() did not convert it either). The docs'
+        # intended routes are hook_all_methods(class, name, hook)
+        # and get_method(class, name, *param-type-strings), both of
+        # which work on the proxy directly. Try those first; the
+        # java_class enumeration stays as a legacy last resort.
+        def _hook_target(proxy, name, handler, param_type_sets, label):
+            if proxy is None:
+                _diag.append("%s: class not found" % label)
+                return False
+            # Strategy 1: hook_all_methods (all overloads).
+            try:
+                ham = getattr(self, "hook_all_methods", None)
+                if ham is not None:
+                    res = ham(proxy, name, handler)
+                    if res:
+                        return True
+            except Exception as e:
+                _diag.append("%s hook_all_methods: %r" % (label, e))
+            # Strategy 2: get_method + hook_method, per signature.
+            if _get_method is not None:
+                for pts in param_type_sets:
+                    try:
+                        m = _get_method(proxy, name, *pts)
+                        if m is not None:
+                            self.hook_method(m, handler)
+                            return True
+                    except Exception as e:
+                        _diag.append("%s get_method%s: %r" % (label, pts, e))
+            # Strategy 3: legacy java_class enumeration.
+            try:
+                if _java_class is not None:
+                    jc = _java_class(proxy)
+                if jc is not None and hasattr(jc, "getDeclaredMethods"):
+                    for m in jc.getDeclaredMethods():
+                        if str(m.getName()) == name:
+                            self.hook_method(m, handler)
+                            return True
+            except Exception as e:
+                _diag.append("%s legacy: %r" % (label, e))
+            _diag.append("%s: all strategies failed" % label)
+            return False
+
+        def _find(name):
+            try:
+                return find_class(name)
+            except Exception:
+                return None
+
+        # 1) The client's own verdict entry (bonus layer).
+        class AyuHook(MethodHook):
+            def before_hooked_method(self, param):
+                try:
+                    plugin._ayu_filter_before(param)
+                except Exception as e:
+                    _log("ayu hook: %s" % e)
+        ayu_proxy = None
+        for cand in ("com.radolyn.ayugram.AyuFilter",
+                     "com.radolyn.ayugram.filters.AyuFilter",
+                     "com.radolyn.ayugram.utils.AyuFilter"):
+            ayu_proxy = _find(cand)
+            if ayu_proxy is not None:
+                break
+        if _hook_target(ayu_proxy, "isFiltered", AyuHook(),
+                        [("org.telegram.messenger.MessageObject",
+                          "org.telegram.messenger.MessageObject$GroupedMessages")],
+                        "AyuFilter.isFiltered"):
+            hooked.append("AyuFilter.isFiltered")
+
+        # 2) Chat adapter render hide (main layer).
+        class ViewTypeHook(MethodHook):
+            def after_hooked_method(self, param):
+                try:
+                    plugin._view_type_after(param)
+                except Exception as e:
+                    _log("viewType: %s" % e)
+        adapter_proxy = None
+        for cand in ("org.telegram.ui.ChatActivity$ChatActivityAdapter",
+                     "org.telegram.ui.ChatActivityAdapter",
+                     "org.telegram.ui.ChatActivity$ChatAdapter"):
+            adapter_proxy = _find(cand)
+            if adapter_proxy is not None:
+                break
+        if adapter_proxy is None:
+            _diag.append("adapter: class not found under any known name")
+        elif _hook_target(adapter_proxy, "getItemViewType", ViewTypeHook(),
+                          [("int",)], "adapter.getItemViewType"):
+            hooked.append("adapter.getItemViewType")
+
+        # 3) ChatActivity: drop + refresh hooks.
+        chat_proxy = _find("org.telegram.ui.ChatActivity")
+        if chat_proxy is None:
+            _diag.append("ChatActivity: class not found")
+        else:
+            # NotificationCenter.messagesDidLoad id, for the
+            # generic didReceivedNotification fallback.
+            try:
+                _nc = jclass("org.telegram.messenger.NotificationCenter")
+                self._nc_messages_did_load = int(_nc.messagesDidLoad)
+            except Exception:
+                try:
+                    _ncp = _find("org.telegram.messenger.NotificationCenter")
+                    self._nc_messages_did_load = int(_ncp.messagesDidLoad)
+                except Exception:
+                    self._nc_messages_did_load = None
+
+            class LoadHook(MethodHook):
+                def before_hooked_method(self, param):
+                    try:
+                        plugin._load_before(param)
+                    except Exception as e:
+                        _log("load: %s" % e)
+
+            class GenericLoadHook(MethodHook):
+                def before_hooked_method(self, param):
+                    try:
+                        plugin._generic_load_before(param)
+                    except Exception as e:
+                        _log("generic load: %s" % e)
+
+            class NewMsgHook(MethodHook):
+                def before_hooked_method(self, param):
+                    try:
+                        plugin._new_messages_before(param)
+                    except Exception as e:
+                        _log("newmsg: %s" % e)
+
+            class ResumeHook(MethodHook):
+                def after_hooked_method(self, param):
+                    try:
+                        plugin._chat_resumed(param.thisObject)
+                    except Exception as e:
+                        _log("resume: %s" % e)
+
+            if _hook_target(chat_proxy, "didReceivedNotification_messagesDidLoad",
+                            LoadHook(), [("int", "int", "java.lang.Object[]")],
+                            "messagesDidLoad"):
+                hooked.append("messagesDidLoad")
+            elif _hook_target(chat_proxy, "didReceivedNotification",
+                              GenericLoadHook(), [("int", "int", "java.lang.Object[]")],
+                              "didReceivedNotification"):
+                hooked.append("messagesDidLoad")
+            if _hook_target(chat_proxy, "processNewMessages", NewMsgHook(),
+                            [("java.util.ArrayList",), ("java.util.ArrayList", "boolean")],
+                            "processNewMessages"):
+                hooked.append("processNewMessages")
+            if _hook_target(chat_proxy, "onResume", ResumeHook(), [()],
+                            "onResume"):
+                hooked.append("onResume")
+
+        # 5) Dialog list fallback: DialogCell.update(int, boolean).
+        class DialogHook(MethodHook):
+            def before_hooked_method(self, param):
+                try:
+                    plugin._dialog_before(param.thisObject, param.args)
+                except Exception as e:
+                    _log("dialog before: %s" % e)
+
+            def after_hooked_method(self, param):
+                try:
+                    plugin._dialog_after(param.thisObject)
+                except Exception as e:
+                    _log("dialog after: %s" % e)
+        dialog_proxy = _find("org.telegram.ui.Cells.DialogCell")
+        if dialog_proxy is None:
+            _diag.append("DialogCell: class not found")
+        elif _hook_target(dialog_proxy, "update", DialogHook(),
+                          [("int", "boolean")], "DialogCell.update"):
+            hooked.append("dialogCell.update")
+
+        # 6) Text-selection menu ("填入规则" in the floating
+        # selection toolbar): arm a discovery hook on
+        # TextSelectionHelper.createActionCallback; the anonymous
+        # callback class is hooked the first time a chat creates
+        # its helper (see _sel_discover).
+        class SelDiscoverHook(MethodHook):
+            def after_hooked_method(self, param):
+                try:
+                    plugin._sel_discover(param.getResult())
+                except Exception as e:
+                    _log("sel discover hook: %s" % e)
+        self._sel_discover_hook = SelDiscoverHook()
+        self._sel_ready = False
+        sel_proxy = None
+        for cand in ("org.telegram.ui.Cells.TextSelectionHelper",
+                     "org.telegram.ui.Components.TextSelectionHelper"):
+            sel_proxy = _find(cand)
+            if sel_proxy is not None:
+                break
+        if _hook_target(sel_proxy, "createActionCallback",
+                        self._sel_discover_hook, [()],
+                        "textSelection.createActionCallback"):
+            hooked.append("sel.createCallback")
+
+        _off = self._t("hook_off")
+        _sep = ", " if self._lang() == "en" else "、"
+        self._hook_status = _sep.join([
+            self._t("hook_client") + ("✓" if "AyuFilter.isFiltered" in hooked else _off),
+            self._t("hook_render") + ("✓" if "adapter.getItemViewType" in hooked else _off),
+            self._t("hook_drop") + ("✓" if ("processNewMessages" in hooked or "messagesDidLoad" in hooked) else _off),
+            self._t("hook_resume") + ("✓" if "onResume" in hooked else _off),
+            self._t("hook_dialogs") + ("✓" if "dialogCell.update" in hooked else _off),
+            self._t("hook_selmenu") + ("✓" if "sel.createCallback" in hooked else _off),
+        ])
+        _log("loaded, hooks: %s" % (hooked,))
+        try:
+            self._applied_sig = self._config_sig()
+        except Exception:
+            pass
+        try:
+            self._purge_snapshots()
+        except Exception:
+            pass
+        try:
+            self.log("Ayu AdFilter loaded")
+        except Exception:
+            pass
+
+    def on_plugin_unload(self):
+        try:
+            self._flush_snapshots()
+        except Exception:
+            pass
+        _log("unloaded")
