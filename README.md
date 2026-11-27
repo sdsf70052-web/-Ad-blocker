@@ -34,7 +34,7 @@ No scoring, no heuristics, no machine learning — a message is blocked **only**
 
 One text field, two layouts — both are the same format the client's built-in filter uses:
 
-- **One line, `|` separated** (recommended): `keyword1|keyword2|@someuser|黎明黑盒`
+- **One line, `|` separated** (recommended): `keyword1|keyword2|@someuser`
 - **One rule per line**.
 
 Each entry is a regular expression; plain keywords work as-is. Whitelist entries exempt a sender/dialog from the domain and rule layers. Blocked senders accept numeric IDs, `@usernames` or name fragments (forwards count by their origin).
